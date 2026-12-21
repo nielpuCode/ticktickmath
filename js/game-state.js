@@ -168,6 +168,7 @@ const G = (globalThis.MathSprintGame = globalThis.MathSprintGame || {});
 
   function setGraceDur(n, save) {
     hostGraceSec = Math.max(0, Math.min(10, Number.isFinite(n) ? n : 3));
+    if (multiState && multiState.role === 'host' && multiState.phase === 'lobby') multiState.graceSec = hostGraceSec;
     const el = $('grace-count');
     if (el) el.value = String(hostGraceSec);
     const disp = $('g-display');

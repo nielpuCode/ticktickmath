@@ -68,6 +68,27 @@
     return out;
   };
 
+  // Survives mobile app switches: the signaling socket can drop while the
+  // page is frozen, so the game layer re-checks this on resume.
+  Multi.prototype.isAlive = function () {
+    const p = this.peer;
+    return !!(p && p.open && !p.disconnected && !p.destroyed);
+  };
+
+  Multi.prototype.watchPeer = function (peer) {
+    const self = this;
+    peer.on('disconnected', function () {
+      if (self.peer !== peer) return;
+      try {
+        peer.reconnect();
+      } catch (e) {}
+    });
+    peer.on('close', function () {
+      if (self.peer !== peer) return;
+      self.emit('peer-lost', self.role);
+    });
+  };
+
   // Optional reuseCode reclaims the same room after a refresh so waiting
   // guests can rejoin it. Falls back to a fresh code when invalid/absent.
   Multi.prototype.createRoom = function (reuseCode) {
@@ -81,14 +102,19 @@
       this.emit('error', 'PeerJS not loaded');
       return;
     }
-    this.peer = new Peer('ttm-' + this.code);
-    this.peer.on('open', function () {
+    const peer = new Peer('ttm-' + this.code);
+    this.peer = peer;
+    this.watchPeer(peer);
+    peer.on('open', function () {
+      if (self.peer !== peer) return;
       self.emit('room-ready', self.code);
     });
-    this.peer.on('connection', function (conn) {
+    peer.on('connection', function (conn) {
+      if (self.peer !== peer) return;
       self.setupConn(conn, conn.peer);
     });
-    this.peer.on('error', function (err) {
+    peer.on('error', function (err) {
+      if (self.peer !== peer) return;
       self.emit('error', (err && err.type) || 'peer-error');
     });
   };
@@ -110,12 +136,16 @@
       this.emit('error', 'invalid-code');
       return;
     }
-    this.peer = new Peer();
-    this.peer.on('open', function () {
-      const conn = self.peer.connect('ttm-' + self.code, { reliable: true });
+    const peer = new Peer();
+    this.peer = peer;
+    this.watchPeer(peer);
+    peer.on('open', function () {
+      if (self.peer !== peer) return;
+      const conn = peer.connect('ttm-' + self.code, { reliable: true });
       self.setupConn(conn);
     });
-    this.peer.on('error', function (err) {
+    peer.on('error', function (err) {
+      if (self.peer !== peer) return;
       self.emit('error', (err && err.type) || 'peer-error');
     });
   };
@@ -127,20 +157,27 @@
     } else {
       this.conn = conn;
     }
+    // Only the conn currently registered may report events: a late close
+    // from a replaced conn must not tear down the fresh rejoin.
+    const mine = function () {
+      return self.role === 'host' && peerId ? self.conns[peerId] === conn : self.conn === conn;
+    };
     conn.on('open', function () {
+      if (!mine()) return;
       self.emit('connected', peerId || null);
     });
     conn.on('data', function (data) {
+      if (!mine()) return;
       if (!data || !data.type) return;
       if (!data.from) data.from = peerId || 'host';
       self.emit(data.type, data);
     });
-    conn.on('close', function () {
+    const closed = function () {
+      if (!mine()) return;
       self.emit('peer-closed', peerId || 'host');
-    });
-    conn.on('error', function () {
-      self.emit('peer-closed', peerId || 'host');
-    });
+    };
+    conn.on('close', closed);
+    conn.on('error', closed);
   };
 
   function trySend(conn, obj) {
@@ -185,25 +222,30 @@
   };
 
   Multi.prototype.leave = function () {
-    if (this.conn) {
-      try {
-        this.conn.close();
-      } catch (e) {}
-    }
-    const ids = Object.keys(this.conns);
-    for (let i = 0; i < ids.length; i++) {
-      try {
-        this.conns[ids[i]].close();
-      } catch (e) {}
-    }
-    if (this.peer) {
-      try {
-        this.peer.destroy();
-      } catch (e) {}
-    }
-    this.peer = null;
+    // Detach before closing: handlers check identity, so intentional leave
+    // never fires peer-closed/peer-lost into the next room's state.
+    const conn = this.conn;
+    const conns = this.conns;
+    const peer = this.peer;
     this.conn = null;
     this.conns = {};
+    this.peer = null;
+    if (conn) {
+      try {
+        conn.close();
+      } catch (e) {}
+    }
+    const ids = Object.keys(conns);
+    for (let i = 0; i < ids.length; i++) {
+      try {
+        conns[ids[i]].close();
+      } catch (e) {}
+    }
+    if (peer) {
+      try {
+        peer.destroy();
+      } catch (e) {}
+    }
   };
 
   const api = {

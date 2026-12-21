@@ -24,7 +24,7 @@ const G = (globalThis.MathSprintGame = globalThis.MathSprintGame || {});
   const multi = globalThis.multi;
   // Refresh recovery: rejoin pacing (module-scoped; only this core uses it).
   let rejoinTimer = null;
-  const RECLAIM_TRIES = 3;
+  const RECLAIM_TRIES = 15;
   const RECLAIM_DELAY_MS = 2000;
   const REJOIN_EVERY_MS = 3000;
   const REJOIN_MAX = 20;
@@ -433,6 +433,11 @@ const G = (globalThis.MathSprintGame = globalThis.MathSprintGame || {});
 
   function broadcastRoster() {
     if (!multiState || multiState.role !== 'host') return;
+    // Settings can change after room creation: keep the refresh ticket current
+    // so reclaim restores the same rounds/grace/name, not the original ones.
+    if (multiState.phase === 'lobby' && multiState.code) {
+      saveRoomTicket({ role: 'host', code: multiState.code, name: multiState.myName, typed: multiState.typedName, rounds: multiState.pendingCount, grace: multiState.graceSec, hard: hostHard });
+    }
     multi.send({
       type: 'roster',
       players: partyApi.rosterList(multiState.party),
@@ -442,8 +447,34 @@ const G = (globalThis.MathSprintGame = globalThis.MathSprintGame || {});
     });
   }
 
+  // Real link check: connOpen is a one-way flag and goes stale after a mobile
+  // app switch kills the socket. Host needs the broker to accept new guests;
+  // guest only needs the open WebRTC conn.
+  function linkAlive() {
+    if (!multiState) return false;
+    if (multiState.role === 'host') return !!(multi.isAlive && multi.isAlive());
+    return !!(multi.conn && multi.conn.open);
+  }
+
   function refreshRoster() {
     if (!multiState || multiState.phase !== 'lobby') return;
+    if (!linkAlive()) {
+      // Only rebuild a link that used to work: pageshow also fires on a
+      // normal load, and must not restart an in-flight join.
+      if (multiState.role === 'host') {
+        if (!multiState.code) return;
+        multiState.reclaiming = true;
+        multiState.reclaimTries = 0;
+        multi.createRoom(multiState.code);
+      } else {
+        if (!multiState.me && !multiState.connOpen) return;
+        multiState.connOpen = false;
+        $('wait-status-guest').textContent = 'Reconnecting…';
+        multi.joinRoom(multiState.code);
+        startJoinTimer();
+      }
+      return;
+    }
     renderRoom();
     if (multiState.role === 'host') broadcastRoster();
     else if (multiState.connOpen) multi.send({ type: 'hello', name: multiState.myName });
@@ -507,7 +538,7 @@ const G = (globalThis.MathSprintGame = globalThis.MathSprintGame || {});
 
     const roundsTxt = multiState.pendingCount > 0 ? ' · ' + multiState.pendingCount + ' questions' : '';
     if (both) status.textContent = 'Everyone ready, starting…';
-    else if (multiState.role === 'host' && partyApi.size(multiState.party) < 2 && !multiState.connOpen) {
+    else if (multiState.role === 'host' && partyApi.size(multiState.party) < 2) {
       const qn = multiState.pendingCount || hostQuestionCount || '';
       status.textContent = 'Share this code' + (qn ? ' · ' + qn + ' questions' : '') + ' · waiting for players…';
     } else if (multiState.myReady) status.textContent = 'Waiting for: ' + waitingLabel + roundsTxt;
@@ -760,6 +791,13 @@ const G = (globalThis.MathSprintGame = globalThis.MathSprintGame || {});
       updateReadyUI();
     });
 
+    // Broker socket died while the page stayed open (app switch, sleep,
+    // network change): rebuild the link instead of showing a dead room.
+    multi.on('peer-lost', function () {
+      if (!multiState || multiState.phase !== 'lobby') return;
+      refreshRoster();
+    });
+
     multi.on('hello', function (data) {
       if (!multiState || multiState.role !== 'host') return;
       const from = data && data.from;
@@ -971,8 +1009,7 @@ const G = (globalThis.MathSprintGame = globalThis.MathSprintGame || {});
           return;
         }
         multiState.reclaiming = false;
-        if (multiState.reclaimTries > 0) clearRoomTicket(); // stale ticket: don't loop reclaim on next refresh
-        showMultiError(msg + ' Tap Retry for a fresh code, then share again.');
+        showMultiError(msg + ' Tap Retry to try the same room again, or Cancel to start a new one.');
         try {
           if (multi.peer) multi.peer.destroy();
         } catch (e) {}

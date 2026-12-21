@@ -281,12 +281,18 @@ const G = (globalThis.MathSprintGame = globalThis.MathSprintGame || {});
     if (!multiState || multiState.role !== 'host' || multiState.phase !== 'lobby') return;
     clearMultiError();
     hideRetryHost();
-    $('wait-status').textContent = 'Creating room…';
+    $('wait-status').textContent = 'Reclaiming room…';
     updateReadyUI();
-    multi.createRoom();
+    multiState.reclaiming = true;
+    multiState.reclaimTries = 0;
+    multi.createRoom(multiState.code);
   });
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden) refreshRoster();
+  });
+  // bfcache restore keeps JS state but the socket is already dead.
+  window.addEventListener('pageshow', function () {
+    refreshRoster();
   });
   window.addEventListener('online', function () {
     refreshRoster();
