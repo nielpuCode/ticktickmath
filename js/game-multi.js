@@ -27,7 +27,7 @@ const G = (globalThis.MathSprintGame = globalThis.MathSprintGame || {});
   const RECLAIM_TRIES = 15;
   const RECLAIM_DELAY_MS = 2000;
   const REJOIN_EVERY_MS = 3000;
-  const REJOIN_MAX = 20;
+  const REJOIN_MAX = 60;
 
   function clearRejoin() {
     if (rejoinTimer !== null) {
@@ -463,8 +463,22 @@ const G = (globalThis.MathSprintGame = globalThis.MathSprintGame || {});
       // normal load, and must not restart an in-flight join.
       if (multiState.role === 'host') {
         if (!multiState.code) return;
+        // Prefer broker reconnect over rebuilding: it keeps live guest conns.
+        const peer = multi.peer;
+        if (peer && peer.disconnected && !peer.destroyed) {
+          try {
+            peer.reconnect();
+            return;
+          } catch (e) {}
+        }
         multiState.reclaiming = true;
         multiState.reclaimTries = 0;
+        // Fresh roster: old conns die with the peer, guests re-hello with new
+        // ids. Keep only the host or ghosts block the ready gate.
+        multiState.party = partyApi.createRoom();
+        partyApi.addPlayer(multiState.party, 'host', multiState.myName || 'Host');
+        multiState.me = 'host';
+        multiState.myReady = false;
         multi.createRoom(multiState.code);
       } else {
         if (!multiState.me && !multiState.connOpen) return;
@@ -1022,6 +1036,12 @@ const G = (globalThis.MathSprintGame = globalThis.MathSprintGame || {});
       }
       if (multiState && multiState.phase === 'lobby' && multiState.role === 'guest') {
         if (rejoinTimer !== null) return; // host-watch ping: loop retries, stay quiet
+        // Host likely backgrounded/reclaiming: wait on the same code instead
+        // of bouncing the guest out before the host returns.
+        if (type === 'peer-unavailable' || type === 'network' || type === 'socket-error' || type === 'socket-closed' || type === 'server-error') {
+          startHostWatch(msg);
+          return;
+        }
         enterMultiSetup(); // re-rolls an unsaved random name
         showMultiError(msg);
         return;
